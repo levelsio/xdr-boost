@@ -333,7 +333,13 @@ class XDRApp: NSObject, NSApplicationDelegate {
 
         let frame = screen.frame
         let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
-        window.level = .screenSaver
+        // Sit above every other window, including third-party input-method
+        // candidate panels (they use assistive-tech / high window levels and
+        // were previously composited ABOVE a .screenSaver overlay, so they
+        // missed the boost and looked grey next to the brightened desktop).
+        // The overlay is transparent, ignores mouse events and only multiplies,
+        // so covering system UI does not block interaction.
+        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.maximumWindow)))
         window.backgroundColor = .clear
         window.isOpaque = false
         window.hasShadow = false
