@@ -21,13 +21,23 @@ final class BrightnessHUD {
         let background = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
         background.material = .popover
         background.state = .active
-        background.wantsLayer = true
-        background.layer?.cornerRadius = 20
-        background.layer?.cornerCurve = .continuous
-        background.layer?.masksToBounds = true
+        background.maskImage = Self.roundedMask(radius: 20)
         sliderView.frame = NSRect(x: 4, y: 6, width: size.width - 8, height: 58)
         background.addSubview(sliderView)
         panel.contentView = background
+    }
+
+    // A layer corner radius does not clip the blur behind the window; a mask does.
+    private static func roundedMask(radius: CGFloat) -> NSImage {
+        let side = radius * 2 + 1
+        let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+        image.resizingMode = .stretch
+        return image
     }
 
     func update(position: Double?, text: String) {
