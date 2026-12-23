@@ -1,13 +1,27 @@
 PREFIX ?= /usr/local
 BINARY = xdr-boost
 BUILD_DIR = .build
+APP = $(BUILD_DIR)/XDR Boost.app
+APP_DIR ?= /Applications
 
-.PHONY: build install uninstall clean launch-agent remove-agent
+.PHONY: build app install-app install uninstall clean launch-agent remove-agent
 
 build:
 	@mkdir -p $(BUILD_DIR)
-	swiftc -O -o $(BUILD_DIR)/$(BINARY) Sources/main.swift \
+	swiftc -O -o $(BUILD_DIR)/$(BINARY) Sources/*.swift \
 		-framework Cocoa -framework MetalKit -framework Metal
+
+app:
+	rm -rf "$(APP)"
+	@mkdir -p "$(APP)/Contents/MacOS"
+	swiftc -O -o "$(APP)/Contents/MacOS/$(BINARY)" Sources/*.swift \
+		-framework Cocoa -framework MetalKit -framework Metal
+	cp Info.plist "$(APP)/Contents/Info.plist"
+	codesign --force --sign - "$(APP)"
+
+install-app: app
+	rm -rf "$(APP_DIR)/XDR Boost.app"
+	ditto "$(APP)" "$(APP_DIR)/XDR Boost.app"
 
 install: build
 	install -d $(PREFIX)/bin

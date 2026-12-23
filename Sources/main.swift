@@ -1,5 +1,4 @@
 import Cocoa
-import MetalKit
 import Carbon.HIToolbox
 
 // MARK: - Kill switch: `xdr-boost --kill` terminates any running instance
@@ -16,61 +15,60 @@ if CommandLine.arguments.contains("--kill") || CommandLine.arguments.contains("-
     exit(0)
 }
 
-class Renderer: NSObject, MTKViewDelegate {
-    var commandQueue: MTLCommandQueue
-    init(device: MTLDevice) { self.commandQueue = device.makeCommandQueue()! }
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
-    func draw(in view: MTKView) {
-        guard let desc = view.currentRenderPassDescriptor,
-              let buf = commandQueue.makeCommandBuffer(),
-              let enc = buf.makeRenderCommandEncoder(descriptor: desc) else { return }
-        enc.endEncoding()
-        if let drawable = view.currentDrawable {
-            buf.present(drawable)
-        }
-        buf.commit()
-    }
-}
-
 class XDRApp: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
-    var overlayWindow: NSWindow?
-    var boostView: MTKView?
-    var device: MTLDevice!
-    var boostRenderer: Renderer?
-    var isActive = false
     var shouldBeActive = false  // tracks user intent across sleep/lock cycles
-    var boostLevel: Double = 2.0
+    var boostLevel: Double = 1.0
+    var lastBoost: Double = 2.0       // what the toggle turns on
+    var brightnessBeforeToggle: Double?
+    var teardownTimer: Timer?
+    var fullBrightnessSince: Date?
+    var holdFullUntil: Date?          // macOS also reacts to "down" presses made in XDR
+    var holdTimer: Timer?
     var maxEDR: CGFloat = 1.0
     var hotkeyRef: EventHotKeyRef?
     var watchdogTimer: Timer?
 
-    var screenshotMonitor: Any?
-    var suppressedForScreenshot = false
-    var screenshotRestoreTimer: Timer?
-
     var toggleItem: NSMenuItem!
     var shortcutItem: NSMenuItem!
-    var boostItems: [NSMenuItem] = []
+    var permissionItem: NSMenuItem!
+    var sliderView: BrightnessSliderView!
+
+    var display: BuiltInDisplay!
+    var xdr: XDRBoost!
+    var brightnessKeys: BrightnessKeys!   // fallback when the keys cannot be remapped
+    let keyRemap = BrightnessKeyRemap()
+    var remapHotkeysReady = false
+    var keyRepeatTimer: Timer?
+    var hud: BrightnessHUD!
+
+    // Backlight power keeps rising up to 4x; the "potential" EDR value is higher.
+    var scale: BrightnessScale { BrightnessScale(maxBoost: min(4.0, Double(maxEDR))) }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        guard let dev = MTLCreateSystemDefaultDevice() else {
+        guard let display = BuiltInDisplay() else {
+            fputs("DisplayServices is unavailable, cannot control brightness\n", stderr); exit(1)
+        }
+        guard let xdr = XDRBoost(display: display) else {
             fputs("No Metal device\n", stderr); exit(1)
         }
-        device = dev
-        maxEDR = NSScreen.main?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0
+        self.display = display
+        self.xdr = xdr
+        maxEDR = BuiltInDisplay.screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0
         guard maxEDR > 1.0 else {
             fputs("Display doesn't support XDR\n", stderr); exit(1)
         }
 
         if CommandLine.arguments.count > 1, let v = Double(CommandLine.arguments[1]) {
-            boostLevel = min(max(v, 1.0), Double(maxEDR))
+            if v > 1.0 { lastBoost = min(v, scale.maxBoost) }
         }
 
         setupStatusBar()
         registerGlobalHotkey()
         observeSleepWake()
-        observeScreenshots()
+        display.observe { [weak self] in self?.syncWithSystemBrightness() }
+        startBrightnessKeys()
+        syncWithSystemBrightness()
         fputs("XDR Boost ready — click menu bar icon or press Ctrl+Option+Cmd+V to toggle\n", stderr)
         fputs("Emergency kill: run `xdr-boost --kill` or press Ctrl+Option+Cmd+V\n", stderr)
         fputs("Max EDR: \(maxEDR)x\n", stderr)
@@ -81,6 +79,7 @@ class XDRApp: NSObject, NSApplicationDelegate {
     func registerGlobalHotkey() {
         let hotkeyID = EventHotKeyID(signature: OSType(0x58445242), id: 1) // "XDRB"
         var ref: EventHotKeyRef?
+        installHotkeyHandler()
 
         // Ctrl+Option+Cmd+V  (kVK_ANSI_V = 0x09)
         let status = RegisterEventHotKey(
@@ -94,15 +93,32 @@ class XDRApp: NSObject, NSApplicationDelegate {
 
         if status == noErr {
             hotkeyRef = ref
-            // Install Carbon event handler for hotkey
-            var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-            InstallEventHandler(GetApplicationEventTarget(), { (_, event, userData) -> OSStatus in
-                let app = Unmanaged<XDRApp>.fromOpaque(userData!).takeUnretainedValue()
-                DispatchQueue.main.async { app.toggleXDR() }
-                return noErr
-            }, 1, &eventType, Unmanaged.passUnretained(self).toOpaque(), nil)
         } else {
             fputs("Could not register global hotkey (Ctrl+Option+Cmd+V)\n", stderr)
+        }
+    }
+
+    func installHotkeyHandler() {
+        var eventTypes = [kEventHotKeyPressed, kEventHotKeyReleased].map {
+            EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0))
+        }
+        InstallEventHandler(GetApplicationEventTarget(), { (_, event, userData) -> OSStatus in
+            let app = Unmanaged<XDRApp>.fromOpaque(userData!).takeUnretainedValue()
+            var hotkey = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                              nil, MemoryLayout<EventHotKeyID>.size, nil, &hotkey)
+            let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
+            DispatchQueue.main.async { app.handleHotkey(hotkey.id, pressed: pressed) }
+            return noErr
+        }, eventTypes.count, &eventTypes, Unmanaged.passUnretained(self).toOpaque(), nil)
+    }
+
+    func handleHotkey(_ id: UInt32, pressed: Bool) {
+        switch id {
+        case 1: if pressed { toggleXDR() }
+        case 2, 3: pressed ? beginKeyRepeat(.up, fine: id == 3) : endKeyRepeat()
+        case 4, 5: pressed ? beginKeyRepeat(.down, fine: id == 5) : endKeyRepeat()
+        default: break
         }
     }
 
@@ -115,8 +131,16 @@ class XDRApp: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
+        menu.delegate = self
 
-        toggleItem = NSMenuItem(title: "Turn On", action: #selector(toggleXDR), keyEquivalent: "b")
+        sliderView = BrightnessSliderView { [weak self] position in self?.setPosition(position) }
+        hud = BrightnessHUD { [weak self] position in self?.setPosition(position) }
+        let sliderItem = NSMenuItem()
+        sliderItem.view = sliderView
+        menu.addItem(sliderItem)
+        menu.addItem(NSMenuItem.separator())
+
+        toggleItem = NSMenuItem(title: "Turn XDR On", action: #selector(toggleXDR), keyEquivalent: "b")
         toggleItem.target = self
         menu.addItem(toggleItem)
 
@@ -124,27 +148,9 @@ class XDRApp: NSObject, NSApplicationDelegate {
         shortcutItem.isEnabled = false
         menu.addItem(shortcutItem)
 
-        menu.addItem(NSMenuItem.separator())
-
-        let levelHeader = NSMenuItem(title: "Brightness Level", action: nil, keyEquivalent: "")
-        levelHeader.isEnabled = false
-        menu.addItem(levelHeader)
-
-        let levels: [(String, Double)] = [
-            ("1.5x — Subtle", 1.5),
-            ("2.0x — Normal", 2.0),
-            ("3.0x — Bright", 3.0),
-            ("4.0x — Max", 4.0),
-        ]
-
-        for (title, level) in levels {
-            let item = NSMenuItem(title: title, action: #selector(setBoostLevel(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = Int(level * 100)
-            item.state = (level == boostLevel) ? .on : .off
-            menu.addItem(item)
-            boostItems.append(item)
-        }
+        permissionItem = NSMenuItem(title: "Allow Input Monitoring…", action: #selector(requestKeyPermission), keyEquivalent: "")
+        permissionItem.target = self
+        menu.addItem(permissionItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -155,6 +161,211 @@ class XDRApp: NSObject, NSApplicationDelegate {
         statusItem.menu = menu
     }
 
+    // MARK: - Brightness
+
+    func setPosition(_ position: Double) {
+        let target = scale.levels(at: position)
+        brightnessBeforeToggle = nil
+        stopHoldingFullBrightness()
+        if target.boost > 1 {
+            setBoost(target.boost)
+        } else {
+            setBoost(1)
+            display.set(target.brightness)
+        }
+        refreshUI()
+    }
+
+    func setBoost(_ boost: Double) {
+        let wasBoosted = shouldBeActive
+        boostLevel = boost
+        shouldBeActive = boost > 1
+        teardownTimer?.invalidate()
+        teardownTimer = nil
+
+        if shouldBeActive {
+            lastBoost = boost
+            if !wasBoosted { display.set(1) }
+        }
+        if shouldBeActive {
+            xdr.set(boost)
+        } else if xdr.isEngaged {
+            xdr.set(1)
+            scheduleTeardown()
+        }
+        refreshUI()
+    }
+
+    // Keeping the headroom open briefly avoids brightness jumps while the slider
+    // is dragged across the XDR boundary.
+    func scheduleTeardown() {
+        let timer = Timer(timeInterval: 2.0, repeats: false) { [weak self] _ in
+            guard let self = self, !self.shouldBeActive else { return }
+            self.xdr.disengage()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        teardownTimer = timer
+    }
+
+    /// Follows changes made elsewhere: brightness keys, Control Center, auto-brightness.
+    func syncWithSystemBrightness() {
+        let brightness = display.brightness
+        if let brightness = brightness, brightness < 0.995 {
+            fullBrightnessSince = nil
+            if let until = holdFullUntil, until > Date() {
+                display.set(1)
+                return
+            }
+        } else if brightness != nil, fullBrightnessSince == nil {
+            fullBrightnessSince = Date()
+        }
+        // Lowering system brightness means the user wants a dimmer screen, so XDR
+        // ends. The tolerance keeps small auto-brightness drift from ending it.
+        if shouldBeActive, let brightness = brightness, brightness < 0.95 {
+            brightnessBeforeToggle = nil
+            setBoost(1)
+        }
+        refreshUI()
+    }
+
+    func refreshUI() {
+        let brightness = display.brightness
+        let position = brightness.map { scale.position(brightness: $0, boost: boostLevel) }
+        let text: String
+        if let brightness = brightness {
+            text = shouldBeActive ? String(format: "XDR %.1f×", boostLevel) : "\(Int((brightness * 100).rounded()))%"
+        } else {
+            text = "Unavailable"
+        }
+        sliderView.update(position: position, text: text)
+        hud.update(position: position, text: text)
+        toggleItem.title = shouldBeActive ? "Turn XDR Off" : "Turn XDR On"
+        permissionItem.isHidden = keyRemap.isActive || (brightnessKeys?.isRunning ?? false)
+
+        let title = shouldBeActive ? String(format: "☀︎ %.1f×", boostLevel) : "☀"
+        if statusItem.button?.title != title { statusItem.button?.title = title }
+    }
+
+    // MARK: - Remapped Brightness Keys
+
+    func registerRemapHotkeys() {
+        let fineModifiers = UInt32(optionKey | shiftKey)
+        let hotkeys: [(id: UInt32, keyCode: UInt32, modifiers: UInt32)] = [
+            (2, BrightnessKeyRemap.upKeyCode, 0), (3, BrightnessKeyRemap.upKeyCode, fineModifiers),
+            (4, BrightnessKeyRemap.downKeyCode, 0), (5, BrightnessKeyRemap.downKeyCode, fineModifiers),
+        ]
+        remapHotkeysReady = hotkeys.allSatisfy { hotkey in
+            var ref: EventHotKeyRef?
+            let id = EventHotKeyID(signature: OSType(0x58445242), id: hotkey.id)
+            return RegisterEventHotKey(hotkey.keyCode, hotkey.modifiers, id, GetApplicationEventTarget(), 0, &ref) == noErr
+        }
+    }
+
+    /// Takes over the keys only while the built-in display can be controlled.
+    func updateKeyRemap() {
+        if remapHotkeysReady && display.brightness != nil {
+            keyRemap.apply()
+        } else {
+            keyRemap.remove()
+        }
+    }
+
+    func beginKeyRepeat(_ key: BrightnessKeys.Key, fine: Bool) {
+        endKeyRepeat()
+        guard stepBrightness(key, fine: fine) else { return }
+        let timer = Timer(fire: Date(timeIntervalSinceNow: 0.35), interval: 0.08, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            if !self.stepBrightness(key, fine: fine) { self.endKeyRepeat() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        keyRepeatTimer = timer
+    }
+
+    func endKeyRepeat() {
+        keyRepeatTimer?.invalidate()
+        keyRepeatTimer = nil
+    }
+
+    /// Returns false when a held key should stop: entering XDR takes a new press.
+    func stepBrightness(_ key: BrightnessKeys.Key, fine: Bool) -> Bool {
+        guard let brightness = display.brightness else { return false }
+        let step = fine ? BrightnessScale.fineStep : BrightnessScale.coarseStep
+        var canRepeat = true
+        brightnessBeforeToggle = nil
+
+        if shouldBeActive || (key == .up && brightness >= 0.995) {
+            setBoost(scale.boost(boostLevel, steppedBy: key == .up ? step : -step))
+        } else {
+            let target = min(max(brightness + (key == .up ? step : -step), 0), 1)
+            display.set(target)
+            canRepeat = target < 0.995
+        }
+        refreshUI()
+        hud.show()
+        return canRepeat
+    }
+
+    // MARK: - Brightness Keys
+
+    func startBrightnessKeys() {
+        brightnessKeys = BrightnessKeys { [weak self] key, fine in
+            self?.handleBrightnessKey(key, fine: fine)
+        }
+        registerRemapHotkeys()
+        updateKeyRemap()
+        if !keyRemap.isActive && !brightnessKeys.start() {
+            BrightnessKeys.requestPermission()
+            fputs("Brightness keys need the Input Monitoring permission to reach XDR levels\n", stderr)
+        }
+    }
+
+    @objc func requestKeyPermission() {
+        BrightnessKeys.requestPermission()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // macOS handles every press too, so below 100% there is nothing to do here.
+    func handleBrightnessKey(_ key: BrightnessKeys.Key, fine: Bool) {
+        guard !keyRemap.isActive else { return }
+        let step = fine ? BrightnessScale.fineStep : BrightnessScale.coarseStep
+        switch key {
+        case .up:
+            // The press that reaches 100% must not also enter XDR, and macOS may
+            // apply it before this runs, so 100% has to have settled first.
+            let settled = fullBrightnessSince.map { Date().timeIntervalSince($0) > 0.25 } ?? false
+            guard shouldBeActive || settled else { return }
+            brightnessBeforeToggle = nil
+            setBoost(scale.boost(boostLevel, steppedBy: step))
+        case .down:
+            guard shouldBeActive else {
+                stopHoldingFullBrightness()
+                return
+            }
+            brightnessBeforeToggle = nil
+            holdFullBrightness()
+            setBoost(scale.boost(boostLevel, steppedBy: -step))
+        }
+    }
+
+    func holdFullBrightness() {
+        stopHoldingFullBrightness()
+        holdFullUntil = Date(timeIntervalSinceNow: 0.8)
+        let timer = Timer(timeInterval: 0.75, repeats: false) { [weak self] _ in
+            self?.syncWithSystemBrightness()
+            self?.stopHoldingFullBrightness()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        holdTimer = timer
+    }
+
+    func stopHoldingFullBrightness() {
+        holdTimer?.invalidate()
+        holdTimer = nil
+        holdFullUntil = nil
+    }
+
     // MARK: - Watchdog & Display Changes
 
     func observeSleepWake() {
@@ -163,237 +374,66 @@ class XDRApp: NSObject, NSApplicationDelegate {
             self, selector: #selector(handleDisplayChange),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
 
-        // Watchdog: every 3 seconds, check if XDR should be on but overlay is dead
-        // This handles sleep/wake, lid close/open, lock/unlock — all of them
-        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            guard let self = self, self.shouldBeActive, !self.suppressedForScreenshot else { return }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(handleDisplayChange),
+            name: NSWorkspace.didWakeNotification, object: nil)
 
-            if let window = self.overlayWindow {
-                // Window exists — just make sure it's visible and in front
-                if !window.isVisible {
-                    window.orderFrontRegardless()
-                    fputs("Watchdog — window restored\n", stderr)
-                }
-            } else {
-                // Window is gone (nil) — need to fully recreate
-                self.isActive = false
-                self.maxEDR = NSScreen.main?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0
-                if self.maxEDR > 1.0 {
-                    self.activate()
-                    fputs("Watchdog — XDR recreated\n", stderr)
-                }
-            }
+        // Watchdog: covers sleep/wake, lid close/open, lock/unlock and new keyboards
+        watchdogTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            self.updateKeyRemap()
+            if !self.keyRemap.isActive { self.brightnessKeys.start() }
+            self.syncWithSystemBrightness()
+            self.xdr.refresh()
         }
     }
 
     @objc func handleDisplayChange() {
-        maxEDR = NSScreen.main?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0
-        if isActive {
-            guard let screen = NSScreen.main, let window = overlayWindow else { return }
-
-            // Only tear down / recreate when the screen frame actually changed
-            // (resolution or arrangement change). Brightness changes just update EDR
-            // headroom and should NOT destroy the overlay.
-            if window.frame != screen.frame {
-                deactivate()
-                if maxEDR > 1.0 && shouldBeActive {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                        self?.activate()
-                        fputs("Display changed — XDR refreshed\n", stderr)
-                    }
-                }
-            } else {
-                boostLevel = min(boostLevel, Double(maxEDR))
-                fputs("Display params changed — maxEDR: \(maxEDR)x\n", stderr)
-            }
-        }
-    }
-
-    // MARK: - Screenshot suppression
-    //
-    // The overlay uses a `multiply` compositing filter, which can't be excluded
-    // from screen capture without turning the shot black (see activate()). So to
-    // keep screenshots looking normal we briefly hide the overlay while a capture
-    // is in progress, then restore it.
-    //
-    // Detection: a non-consuming global key monitor watches for the system
-    // screenshot shortcuts (⌘⇧3/4/5/6). Requires Input Monitoring permission.
-
-    func observeScreenshots() {
-        // keyCodes: 3 = 20, 4 = 21, 5 = 23, 6 = 22
-        let shotKeys: Set<UInt16> = [20, 21, 23, 22]
-        screenshotMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self = self else { return }
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            if flags == [.command, .shift] && shotKeys.contains(event.keyCode) {
-                self.suppressForScreenshot()
-            }
-        }
-        if screenshotMonitor == nil {
-            fputs("Could not install screenshot monitor (grant Input Monitoring permission)\n", stderr)
-        }
-    }
-
-    func suppressForScreenshot() {
-        guard isActive, let window = overlayWindow, !suppressedForScreenshot else { return }
-        suppressedForScreenshot = true
-        window.orderOut(nil)
-        fputs("Screenshot detected — overlay hidden\n", stderr)
-        scheduleScreenshotRestore()
-    }
-
-    // Matches the interactive screenshot UI process. The bundle id has moved
-    // around between macOS versions (e.g. Tahoe), so fall back to the bundle/
-    // executable path — otherwise a renamed id breaks detection and the overlay
-    // gets restored mid-capture (which is what corrupts ⌘⇧4-Space window shots).
-    func isCaptureUI(_ app: NSRunningApplication) -> Bool {
-        if let id = app.bundleIdentifier,
-           id == "com.apple.screencaptureui" || id == "com.apple.screenshot" {
-            return true
-        }
-        let path = (app.bundleURL ?? app.executableURL)?.path.lowercased() ?? ""
-        return path.contains("screencaptureui") || path.contains("screenshot")
-    }
-
-    func captureUIIsRunning() -> Bool {
-        NSWorkspace.shared.runningApplications.contains { isCaptureUI($0) }
-    }
-
-    func scheduleScreenshotRestore() {
-        screenshotRestoreTimer?.invalidate()
-        var ticks = 0
-        var sawCaptureUI = false
-        // Keep the overlay hidden for the WHOLE capture session. Interactive
-        // captures (⌘⇧4 region, ⌘⇧4-Space window pick, ⌘⇧5 panel) spawn the
-        // capture UI — wait until we've seen it appear AND go away, so a slow
-        // window pick can't trigger an early restore. Instant captures (⌘⇧3/6)
-        // never spawn a UI, so a ticks>=3 (~1.2s) grace covers them. The grace
-        // also absorbs the brief lag before the UI first shows up. Hard cap
-        // (~30s) guarantees the overlay always returns.
-        screenshotRestoreTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] timer in
-            guard let self = self else { timer.invalidate(); return }
-            ticks += 1
-            if self.captureUIIsRunning() {
-                sawCaptureUI = true
-                return  // stay hidden while the capture UI is up
-            }
-            let interactiveDone = sawCaptureUI
-            let instantDone = !sawCaptureUI && ticks >= 3
-            if interactiveDone || instantDone || ticks > 75 {
-                timer.invalidate()
-                self.screenshotRestoreTimer = nil
-                self.restoreAfterScreenshot()
-            }
-        }
-    }
-
-    func restoreAfterScreenshot() {
-        guard suppressedForScreenshot else { return }
-        suppressedForScreenshot = false
-        guard shouldBeActive else { return }
-        if overlayWindow != nil {
-            overlayWindow?.orderFrontRegardless()
-        } else {
-            activate()
-        }
-        fputs("Screenshot done — overlay restored\n", stderr)
+        maxEDR = BuiltInDisplay.screen?.maximumPotentialExtendedDynamicRangeColorComponentValue ?? 1.0
+        xdr.refresh()
+        refreshUI()
     }
 
     // MARK: - Toggle
 
     @objc func toggleXDR() {
-        if isActive {
-            shouldBeActive = false
-            deactivate()
+        if shouldBeActive {
+            let previous = brightnessBeforeToggle
+            stopHoldingFullBrightness()
+            brightnessBeforeToggle = nil
+            setBoost(1)
+            if let previous = previous { display.set(previous) }
         } else {
-            shouldBeActive = true
-            activate()
+            brightnessBeforeToggle = display.brightness
+            setBoost(lastBoost)
         }
+        refreshUI()
     }
 
-    @objc func setBoostLevel(_ sender: NSMenuItem) {
-        boostLevel = Double(sender.tag) / 100.0
-        for item in boostItems {
-            item.state = (item.tag == sender.tag) ? .on : .off
-        }
-        if isActive, let view = boostView {
-            // Update in-place — no teardown, no flash
-            view.clearColor = MTLClearColor(red: boostLevel, green: boostLevel, blue: boostLevel, alpha: 1.0)
-            view.draw()  // force immediate frame so there's no black gap
-        } else {
-            shouldBeActive = true
-            activate()
-        }
-    }
-
-    // MARK: - XDR Overlay
-
-    func activate() {
-        guard let screen = NSScreen.main else { return }
-
-        let frame = screen.frame
-        let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
-        window.level = .screenSaver
-        window.backgroundColor = .clear
-        window.isOpaque = false
-        window.hasShadow = false
-        window.ignoresMouseEvents = true
-        window.hidesOnDeactivate = false
-        // NOTE: Do NOT set sharingType = .none here. The multiply compositing filter
-        // is still applied during screen capture, and multiplying by an excluded (black)
-        // window makes the entire screenshot/screen go black.
-        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary]
-
-        // Single MTKView that both triggers EDR and provides the boost
-        let boostView = MTKView(frame: frame, device: device)
-        boostView.colorPixelFormat = .rgba16Float
-        boostView.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
-        boostView.layer?.isOpaque = false
-        boostView.preferredFramesPerSecond = 10
-        boostView.clearColor = MTLClearColor(red: boostLevel, green: boostLevel, blue: boostLevel, alpha: 1.0)
-        if let layer = boostView.layer as? CAMetalLayer {
-            layer.wantsExtendedDynamicRangeContent = true
-        }
-        boostRenderer = Renderer(device: device)
-        boostView.delegate = boostRenderer
-
-        // Multiply compositing on the content view layer — composites with
-        // the desktop content BEHIND the window, not within it
-        boostView.wantsLayer = true
-        window.contentView = boostView
-        window.contentView?.layer?.compositingFilter = "multiply"
-        window.orderFrontRegardless()
-        overlayWindow = window
-        self.boostView = boostView
-
-        isActive = true
-        statusItem.button?.title = "☀︎"
-        toggleItem.title = "Turn Off"
-        fputs("XDR ON — \(boostLevel)x\n", stderr)
-    }
-
-    func deactivate() {
-        overlayWindow?.orderOut(nil)
-        overlayWindow = nil
-        boostView = nil
-        boostRenderer = nil
-
-        isActive = false
-        statusItem.button?.title = "☀"
-        toggleItem.title = "Turn On"
-        fputs("XDR OFF\n", stderr)
+    func applicationWillTerminate(_ notification: Notification) {
+        xdr.disengage()
+        keyRemap.remove()
     }
 
     @objc func quit() {
-        deactivate()
         NSApp.terminate(nil)
     }
+}
+
+extension XDRApp: NSMenuDelegate {
+    func menuWillOpen(_ menu: NSMenu) { refreshUI() }
 }
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let del = XDRApp()
 app.delegate = del
-signal(SIGINT) { _ in exit(0) }
-signal(SIGTERM) { _ in exit(0) }
+// Quit through AppKit so the brightness keys are handed back to macOS.
+let signalSources = [SIGINT, SIGTERM].map { number -> DispatchSourceSignal in
+    signal(number, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+    source.setEventHandler { NSApp.terminate(nil) }
+    source.resume()
+    return source
+}
 app.run()
